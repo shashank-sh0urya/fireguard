@@ -98,9 +98,6 @@ export default function Report({ navigate }) {
         setAuthStep('verify')
         setForm((prev) => ({ ...prev, phone: phone.trim() }))
         setMessage(`✅ OTP sent to ${phone.trim()}. Please enter the code you received.`)
-        if (data.otp) {
-          setMessage(`✅ Demo OTP sent to ${phone.trim()}: ${data.otp}`)
-        }
       } else {
         setMessage(`❌ ${data.error || 'Unable to send OTP'}`)
       }

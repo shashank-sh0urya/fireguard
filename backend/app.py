@@ -8,13 +8,35 @@ import random
 import base64
 import urllib.request
 import urllib.parse
+import urllib.error
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / '.env')
+
+
+def get_demo_mode():
+    env_value = os.getenv('DEMO_MODE', 'false').strip().lower()
+    if env_value in {'true', '1', 'yes', 'on'}:
+        return True
+    if env_value in {'false', '0', 'no', 'off'}:
+        return False
+    return True
+
+
+def is_twilio_configured():
+    return bool(
+        os.getenv('TWILIO_ACCOUNT_SID') and
+        os.getenv('TWILIO_AUTH_TOKEN') and
+        os.getenv('TWILIO_FROM_NUMBER')
+    )
+
 
 # Read DEMO_MODE early at module level
-DEMO_MODE = os.getenv("DEMO_MODE", "False").lower() in {"true", "1", "yes"}
+DEMO_MODE = get_demo_mode()
 print(f"🔧 DEMO_MODE = {DEMO_MODE}")
+print(f"🔧 Twilio configured = {is_twilio_configured()}")
 
 app = Flask(__name__)
 
@@ -22,6 +44,10 @@ app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": "*", "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"]}})
 
 DB_FILE = os.path.join(os.path.dirname(__file__), 'fireguard.db')
+
+# Default country code used when a phone number is entered without one.
+# Change this if most of your users are outside India.
+DEFAULT_COUNTRY_CODE = os.getenv('DEFAULT_COUNTRY_CODE', '91')
 
 # ==================== DATABASE ====================
 
@@ -47,19 +73,50 @@ def generate_otp():
     return str(random.randint(100000, 999999))
 
 
-def send_sms(phone, otp):
-    """Send an OTP via Twilio or demo mode."""
-    if DEMO_MODE:
-        return {'success': True, 'provider': 'demo'}
+def normalize_phone(phone, default_country_code=DEFAULT_COUNTRY_CODE):
+    """
+    Convert a user-entered phone number into E.164 format required by Twilio,
+    e.g. '9876543210' -> '+919876543210'.
 
-    account_sid = os.getenv('TWILIO_ACCOUNT_SID') or 'AC70223be27771bdbf4859ba0bd2021d68'
-    auth_token = os.getenv('TWILIO_AUTH_TOKEN') or '985d40d0d4efc59743682708bb98c484'
+    - If it already starts with '+', it's left as-is.
+    - If it starts with '00', that's treated as an international prefix.
+    - Otherwise, leading zeros are stripped and the default country code is added.
+    """
+    phone = (phone or '').strip().replace(' ', '').replace('-', '')
+    if phone.startswith('+'):
+        return phone
+    if phone.startswith('00'):
+        return '+' + phone[2:]
+    phone = phone.lstrip('0')
+    return f'+{default_country_code}{phone}'
+
+
+def send_sms(phone, otp):
+    """
+    Send an OTP via Twilio, or fall back to demo mode.
+
+    Returns a dict:
+      {'success': True,  'provider': 'demo'}                         -> demo/no Twilio config
+      {'success': True,  'provider': 'twilio'}                       -> real SMS sent
+      {'success': False, 'provider': 'twilio', 'error': ..., ...}     -> real Twilio failure
+    """
+    if DEMO_MODE:
+        return {'success': True, 'provider': 'demo', 'fallback': True}
+
+    if not is_twilio_configured():
+        print('⚠️ Twilio is not configured; using secure fallback mode')
+        return {'success': True, 'provider': 'demo', 'fallback': True}
+
+    account_sid = os.getenv('TWILIO_ACCOUNT_SID')
+    auth_token = os.getenv('TWILIO_AUTH_TOKEN')
     from_number = os.getenv('TWILIO_FROM_NUMBER')
 
-    if account_sid and auth_token and from_number:
+    to_number = normalize_phone(phone)
+
+    try:
         body = f'FireGuard verification code: {otp}. Valid for 10 minutes.'
         data = urllib.parse.urlencode({
-            'To': phone,
+            'To': to_number,
             'From': from_number,
             'Body': body
         }).encode()
@@ -75,9 +132,30 @@ def send_sms(phone, otp):
 
         with urllib.request.urlopen(req, timeout=15) as response:
             response.read()
+
+        print(f"✅ Twilio SMS sent to {to_number}")
         return {'success': True, 'provider': 'twilio'}
 
-    raise RuntimeError('SMS provider not configured. Set DEMO_MODE=True in .env for demo, or set TWILIO_FROM_NUMBER with valid Twilio credentials.')
+    except urllib.error.HTTPError as http_err:
+        try:
+            err_body = http_err.read().decode()
+        except Exception:
+            err_body = str(http_err)
+        print(f"❌ Twilio HTTPError {http_err.code} sending to {to_number}: {err_body}")
+        return {
+            'success': False,
+            'provider': 'twilio',
+            'error': err_body,
+            'error_code': http_err.code
+        }
+
+    except urllib.error.URLError as url_err:
+        print(f"❌ Twilio URLError sending to {to_number}: {url_err}")
+        return {'success': False, 'provider': 'twilio', 'error': str(url_err)}
+
+    except Exception as exc:
+        print(f"❌ Twilio send unexpected error sending to {to_number}: {exc}")
+        return {'success': False, 'provider': 'twilio', 'error': str(exc)}
 
 
 def init_db():
@@ -184,13 +262,22 @@ def send_otp():
         conn.close()
 
         sms_result = send_sms(phone, otp)
+
+        # If Twilio was actually attempted and failed, surface the real error
+        # instead of silently pretending the OTP was sent.
+        if sms_result.get('provider') == 'twilio' and not sms_result.get('success'):
+            return jsonify({
+                'error': 'Failed to send SMS via Twilio',
+                'details': sms_result.get('error', 'Unknown Twilio error'),
+                'error_code': sms_result.get('error_code')
+            }), 502
+
         payload = {
             'success': True,
             'message': 'OTP sent successfully',
             'expires_in_minutes': 10
         }
         if sms_result.get('provider') == 'demo':
-            payload['otp'] = otp
             payload['message'] = 'Demo OTP generated successfully'
 
         return jsonify(payload), 200
